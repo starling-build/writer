@@ -14,6 +14,7 @@
 // The query versions the new helper export for cached standalone deployments.
 import { createFontLoader, fetchFontBytes, fetchAssetResponse } from './font-loader.js?v=asset-cache-1';
 import { PHYSICAL, LOGICAL, LOGICAL_BY_LOCATION } from './keymap.js';
+import { createA11y } from './a11y.js';
 
 // Packaging tools use this capability when reusing an existing web stage.
 export const supportsPreloadedAssets = true;
@@ -166,6 +167,140 @@ const SKWASM_FALLBACK_FAMILY = 'Roboto';
 const SOFT_LINE_BREAK = 0;
 const HARD_LINE_BREAK = 100;
 
+// --- Files with the File System Access API (docs/plans/web-parity.md item 4) ---
+// Handles the app holds by number: a file opened through showOpenFilePicker
+// or placed through showSaveFilePicker, written back on Save.
+const fileHandles = new Map();
+let nextFileHandle = 0;
+function keepFileHandle(handle) {
+  for (const [id, kept] of fileHandles) if (kept === handle) return id;
+  fileHandles.set(++nextFileHandle, handle);
+  return nextFileHandle;
+}
+async function writeFileHandle(handle, bytes) {
+  if (!handle) throw new Error('no such file handle');
+  // A file opened for reading needs the user's yes before it is written.
+  if (handle.queryPermission && await handle.queryPermission({ mode: 'readwrite' }) !== 'granted'
+      && await handle.requestPermission({ mode: 'readwrite' }) !== 'granted') throw new Error('permission refused');
+  const out = await handle.createWritable();
+  await out.write(bytes);
+  await out.close();
+}
+const fileKinds = {
+  docx: 'Word Document', rtf: 'Rich Text Format', md: 'Markdown', txt: 'Plain Text',
+  pptx: 'PowerPoint Presentation', xlsx: 'Excel Workbook', csv: 'CSV (Comma delimited)', tsv: 'Text (Tab delimited)',
+};
+const fileMimes = {
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', rtf: 'application/rtf',
+  md: 'text/markdown', txt: 'text/plain', csv: 'text/csv', tsv: 'text/tab-separated-values',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+};
+
+// --- AutoSave's recovery copies. A tab has no files, so the page keeps one
+// row per tab in IndexedDB (database starling-office, store recovery: id,
+// kind, name, time, bytes). Each tab holds a Web Lock named after its row
+// for as long as it lives, so a row whose lock is free was left by a tab
+// that closed with unsaved changes; such rows are offered to the next app
+// that starts (newest first), which adopts the one it restores. Without
+// IndexedDB or Web Locks nothing is kept or offered.
+const recoveryTab = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+const recoveryLockName = id => `starling-recovery:${id}`;
+const recoveryKeepRows = 10;
+const recoveryKeepBytes = 200 * 1024 * 1024;
+let recoveryDatabase = null;
+const recoveryClaims = new Map();   // offered row id -> release of its lock
+
+function recoveryDb() {
+  recoveryDatabase ??= new Promise((resolve, reject) => {
+    if (!globalThis.indexedDB || !navigator.locks) return reject(new Error('no IndexedDB or Web Locks'));
+    const request = indexedDB.open('starling-office', 1);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains('recovery')) {
+        request.result.createObjectStore('recovery', { keyPath: 'id' });
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  return recoveryDatabase;
+}
+
+function recoveryRequest(mode, work) {
+  return recoveryDb().then(db => new Promise((resolve, reject) => {
+    const transaction = db.transaction('recovery', mode);
+    const result = work(transaction.objectStore('recovery'));
+    transaction.oncomplete = () => resolve(result?.result);
+    transaction.onerror = () => reject(transaction.error);
+  }));
+}
+
+// Takes a row's lock if nobody holds it: resolves to its release, or null.
+function claimRecoveryLock(id) {
+  return new Promise(granted => {
+    navigator.locks.request(recoveryLockName(id), { ifAvailable: true }, lock => {
+      if (!lock) { granted(null); return undefined; }
+      return new Promise(release => granted(release));
+    }).catch(() => granted(null));
+  });
+}
+
+// This tab's lock (held until the tab goes), then the rows closed tabs left.
+// Rows the app does not adopt within a minute are let go for the next tab.
+async function loadRecoveryOffers() {
+  await recoveryDb();
+  navigator.locks.request(recoveryLockName(recoveryTab), () => new Promise(() => {}));
+  const rows = (await recoveryRequest('readonly', store => store.getAll())) ?? [];
+  rows.sort((a, b) => b.time - a.time);
+  const offers = [];
+  for (const row of rows) {
+    if (row.id === recoveryTab) continue;
+    const release = await claimRecoveryLock(row.id);
+    if (!release) continue;
+    recoveryClaims.set(row.id, release);
+    offers.push(row);
+  }
+  setTimeout(() => {
+    for (const release of recoveryClaims.values()) release();
+    recoveryClaims.clear();
+  }, 60000);
+  return offers;
+}
+
+function keepRecovery(kind, name, bytes) {
+  recoveryRequest('readwrite', store => {
+    store.put({ id: recoveryTab, kind, name, time: Date.now(), bytes });
+    // The caps: the newest rows only, and a total size. This tab's row stays.
+    const all = store.getAll();
+    all.onsuccess = () => {
+      let rows = 0, total = 0;
+      for (const row of all.result.sort((a, b) => b.time - a.time)) {
+        rows += 1; total += row.bytes.byteLength;
+        if (row.id !== recoveryTab && (rows > recoveryKeepRows || total > recoveryKeepBytes)) store.delete(row.id);
+      }
+    };
+  }).catch(() => {});
+}
+
+function discardRecovery() {
+  recoveryRequest('readwrite', store => store.delete(recoveryTab)).catch(() => {});
+}
+
+// The app restored a closed tab's row: it becomes this tab's own.
+function adoptRecovery(id) {
+  recoveryRequest('readwrite', store => {
+    const get = store.get(id);
+    get.onsuccess = () => {
+      if (!get.result) return;
+      store.delete(id);
+      store.put({ ...get.result, id: recoveryTab, time: Date.now() });
+    };
+  }).finally(() => {
+    recoveryClaims.get(id)?.();
+    recoveryClaims.delete(id);
+  }).catch(() => {});
+}
+
 // Wraps a fetch so that `onProgress(loaded, total)` sees the bytes go by,
 // without giving up streaming compilation: the body is re-wrapped, the
 // headers (application/wasm among them) kept. `total` is unknown when HTTP
@@ -223,6 +358,16 @@ export async function startStarling({ canvas, app, appBrotli, preloaded, immutab
     return { name: file.name, bytes: new Uint8Array(await response.arrayBuffer()) };
   }));
   startupFiles.catch(() => {});
+  // (Never holds up the start: storage that does not answer in time offers nothing.)
+  const recoveryOffers = Promise.race([
+    loadRecoveryOffers(),
+    new Promise(resolve => setTimeout(() => resolve([]), 2000)),
+  ]).catch(() => []);
+  // (Never holds up the start: storage that does not answer in time lists nothing.)
+  const recentNames = Promise.race([
+    loadRecentNames(),
+    new Promise(resolve => setTimeout(() => resolve([]), 2000)),
+  ]).catch(() => []);
   onPhase?.('Loading editor and fonts…');
   // --- skwasm, single-threaded. Threads need a cross-origin-isolated page
   // (COOP/COEP headers); without them skwasm renders on the main thread,
@@ -327,15 +472,27 @@ export async function startStarling({ canvas, app, appBrotli, preloaded, immutab
       }
       input.accept = accept;
       input.value = '';
-      const answer = (name, bytes) => {
+      const answer = (name, bytes, handle = 0) => {
         const nameBytes = encoder.encode(name);
         const namePointer = nameBytes.length ? swift.starling_alloc(nameBytes.length) : 0;
         if (namePointer) appBytes().set(nameBytes, namePointer);
         const dataPointer = bytes.length ? swift.starling_alloc(bytes.length) : 0;
         if (dataPointer) appBytes().set(bytes, dataPointer);
-        swift.starling_file_opened(namePointer, nameBytes.length, dataPointer, bytes.length);
+        swift.starling_file_opened(namePointer, nameBytes.length, dataPointer, bytes.length, handle);
         if (namePointer) swift.starling_free(namePointer);
       };
+      // Where the browser has its own file picker (Chrome, Edge) the file
+      // comes with a handle, so Save writes it back in place. (A cancel
+      // answers nothing, as with the input below.)
+      if (typeof window.showOpenFilePicker === 'function') {
+        const extensions = accept.split(',').filter(Boolean);
+        window.showOpenFilePicker({ types: [{ description: 'Files', accept: { 'application/octet-stream': extensions } }] })
+          .then(async ([handle]) => {
+            const file = await handle.getFile();
+            answer(file.name, new Uint8Array(await file.arrayBuffer()), keepFileHandle(handle));
+          }, () => {});
+        return;
+      }
       // No cancel handler: the browser's `cancel` is not to be trusted (a
       // headless one fires it as the dialog opens), and a pick that never
       // comes costs the app nothing — the next open supersedes it.
@@ -346,6 +503,28 @@ export async function startStarling({ canvas, app, appBrotli, preloaded, immutab
       };
       input.click();
     },
+    // Save As and Save with the File System Access API: the picked file's
+    // handle is kept here under a number the app holds.
+    can_pick_place() { return typeof window.showSaveFilePicker === 'function' ? 1 : 0; },
+    pick_place(request, namePointer, nameLength, typesPointer, typesLength) {
+      const suggestedName = utf8.decode(appBytes().subarray(namePointer, namePointer + nameLength));
+      const types = utf8.decode(appBytes().subarray(typesPointer, typesPointer + typesLength)).split(',').filter(Boolean)
+        .map((ext) => ({ description: fileKinds[ext] ?? ext.toUpperCase() + ' file',
+                         accept: { [fileMimes[ext] ?? 'application/octet-stream']: ['.' + ext] } }));
+      window.showSaveFilePicker({ suggestedName, types }).then(
+        (handle) => transfer(encoder.encode(handle.name), (pointer, length) =>
+          swift.starling_place_picked(request, keepFileHandle(handle), pointer, length)),
+        (error) => {
+          if (error?.name !== 'AbortError') console.warn('starling: save picker:', error);
+          swift.starling_place_picked(request, 0, 0, 0);
+        });
+    },
+    write_file(request, handle, bytesPointer, byteCount) {
+      const bytes = appBytes().slice(bytesPointer, bytesPointer + byteCount);
+      writeFileHandle(fileHandles.get(handle), bytes).then(
+        () => swift.starling_file_written(request, 1),
+        (error) => { console.warn('starling: save:', error); swift.starling_file_written(request, 0); });
+    },
     download(namePointer, nameLength, bytesPointer, byteCount) {
       const name = utf8.decode(appBytes().subarray(namePointer, namePointer + nameLength));
       const bytes = appBytes().slice(bytesPointer, bytesPointer + byteCount);
@@ -353,6 +532,57 @@ export async function startStarling({ canvas, app, appBrotli, preloaded, immutab
       const a = Object.assign(document.createElement('a'), { href: url, download: name });
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 10000);
+    },
+    recovery_keep(metaPointer, metaLength, bytesPointer, byteCount) {
+      const [kind, name] = utf8.decode(appBytes().subarray(metaPointer, metaPointer + metaLength)).split('\n');
+      keepRecovery(kind, name, appBytes().slice(bytesPointer, bytesPointer + byteCount));
+    },
+    recovery_discard() { discardRecovery(); },
+    recovery_adopt(idPointer, idLength) {
+      adoptRecovery(utf8.decode(appBytes().subarray(idPointer, idPointer + idLength)));
+    },
+    // Recent files: keep a document opened or saved; read a kept one back.
+    recent_keep(namePointer, nameLength, bytesPointer, byteCount, handle) {
+      const name = utf8.decode(appBytes().subarray(namePointer, namePointer + nameLength));
+      const bytes = appBytes().slice(bytesPointer, bytesPointer + byteCount);
+      keepRecent(name, bytes, fileHandles.get(handle)).catch(error => console.warn('starling: recent files:', error));
+    },
+    recent_open(namePointer, nameLength) {
+      const name = utf8.decode(appBytes().subarray(namePointer, namePointer + nameLength));
+      openRecent(name).catch(() => null).then(found => {
+        transfer(encoder.encode(name), (namePointer, nameLength) => found
+          ? transfer(found.bytes, (pointer, length) =>
+              swift.starling_recent_bytes(namePointer, nameLength, pointer, length, found.handle))
+          : swift.starling_recent_bytes(namePointer, nameLength, 0, 0, 0));
+      });
+    },
+    // File > Print: our PDF in a hidden frame, whose print() opens the
+    // browser's print dialog on it (printer, pages, copies). Where a frame
+    // cannot print (some mobile browsers) the PDF opens in a new tab instead.
+    // window.starlingPrinted (name, size, how) is what the Chrome test reads.
+    print_pdf(namePointer, nameLength, bytesPointer, byteCount) {
+      const name = utf8.decode(appBytes().subarray(namePointer, namePointer + nameLength));
+      const bytes = appBytes().slice(bytesPointer, bytesPointer + byteCount);
+      const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+      const fallback = () => {
+        window.starlingPrinted = { name, size: byteCount, how: 'tab' };
+        window.open(url, '_blank');
+      };
+      document.getElementById('starling-print')?.remove();
+      const frame = Object.assign(document.createElement('iframe'), { id: 'starling-print', src: url });
+      frame.title = name;
+      frame.style.cssText = 'position:fixed;right:0;bottom:0;width:1px;height:1px;border:0;opacity:0';
+      frame.onload = () => {
+        try {
+          frame.contentWindow.focus();
+          frame.contentWindow.print();
+          window.starlingPrinted = { name, size: byteCount, how: 'frame' };
+        } catch (e) {
+          fallback();
+        }
+      };
+      document.body.appendChild(frame);
+      setTimeout(() => URL.revokeObjectURL(url), 600000);
     },
     set_title(pointer, length) {
       document.title = utf8.decode(appBytes().subarray(pointer, pointer + length));
@@ -378,7 +608,14 @@ export async function startStarling({ canvas, app, appBrotli, preloaded, immutab
         });
     },
     request_frame() {
-      requestAnimationFrame((now) => swift.starling_begin_frame(now));
+      const draw = () => requestAnimationFrame((now) => swift.starling_begin_frame(now));
+      // Hold frames while a script's fonts download (at most 4 s from the
+      // first), so a document is laid out once with its real faces.
+      const hold = fontLoader?.holdForScripts?.();
+      if (!hold) return draw();
+      const log = (window.__starlingFontHolds ??= []);
+      const began = performance.now();
+      hold.then(() => { log.push(Math.round(performance.now() - began)); draw(); });
     },
     segment(builder) {
       const sp = sk.emscripten_stack_get_current();
@@ -487,19 +724,30 @@ export async function startStarling({ canvas, app, appBrotli, preloaded, immutab
   // once the app runs (below, with the input handlers).
   let softKeyboard = () => {};
   host.soft_keyboard = (show) => softKeyboard(show);
-  // The system clipboard. Writing needs a user gesture, which ⌘C is;
-  // reading asks the browser's permission (Chrome prompts once, Safari
-  // allows it from a gesture) and answers empty when refused.
-  host.clipboard_write = (pointer, length, htmlPointer, htmlLength) => {
+  // Screen readers (a11y.js): the app sends its semantics tree and announcements; the layer is made once the
+  // app runs, with the input handlers, and anything sent before that is kept until then.
+  let a11y = null;
+  let a11yEarly = null;
+  host.a11y_tree = (pointer, length) => {
+    const payload = textIn(pointer, length);
+    if (a11y) a11y.tree(payload); else a11yEarly = payload;
+  };
+  host.announce = (pointer, length, priority) => { if (a11y) a11y.announce(textIn(pointer, length), priority); };
+  // The system clipboard: text, HTML and a PNG picture. Writing needs a
+  // user gesture, which ⌘C is; reading asks the browser's permission
+  // (Chrome prompts once, Safari allows it from a gesture) and answers
+  // empty when refused.
+  host.clipboard_write = (pointer, length, htmlPointer, htmlLength, pngPointer, pngLength) => {
     const text = textIn(pointer, length);
     const html = htmlLength ? textIn(htmlPointer, htmlLength) : '';
+    const png = pngLength ? appBytes().slice(pngPointer, pngPointer + pngLength) : null;
     const fail = (error) => console.warn(`starling: clipboard write: ${error}`);
     try {
-      if (html && window.ClipboardItem && navigator.clipboard?.write) {
-        navigator.clipboard.write([new ClipboardItem({
-          'text/plain': new Blob([text], { type: 'text/plain' }),
-          'text/html': new Blob([html], { type: 'text/html' }),
-        })]).catch(() => navigator.clipboard.writeText(text).catch(fail));
+      if ((html || png) && window.ClipboardItem && navigator.clipboard?.write) {
+        const item = { 'text/plain': new Blob([text], { type: 'text/plain' }) };
+        if (html) item['text/html'] = new Blob([html], { type: 'text/html' });
+        if (png) item['image/png'] = new Blob([png], { type: 'image/png' });
+        navigator.clipboard.write([new ClipboardItem(item)]).catch(() => navigator.clipboard.writeText(text).catch(fail));
       } else {
         navigator.clipboard?.writeText(text).catch(fail);
       }
@@ -617,10 +865,38 @@ export async function startStarling({ canvas, app, appBrotli, preloaded, immutab
   host.copy_location = () => {
     navigator.clipboard?.writeText(location.href).catch((error) => console.warn(`starling: clipboard: ${error}`));
   };
+  // A read takes every flavour on offer (read(): text, HTML, a PNG), so a
+  // paste from another app keeps its formatting; where read() is missing
+  // or refused, the text alone (readText()). The answer is three uint32
+  // lengths and the bytes (starling_clipboard_data).
   host.clipboard_read = (id) => {
-    const answer = (text) => transfer(encoder.encode(text), (pointer, length) => swift.starling_clipboard_text(id, pointer, length));
-    const read = navigator.clipboard?.readText ? navigator.clipboard.readText() : Promise.reject(new Error('no clipboard'));
-    read.then(answer).catch(() => answer(''));
+    const answer = ({ text = '', html = '', png = null } = {}) => {
+      const t = encoder.encode(text), h = encoder.encode(html), p = png ?? new Uint8Array(0);
+      const bytes = new Uint8Array(12 + t.length + h.length + p.length);
+      const head = new DataView(bytes.buffer);
+      head.setUint32(0, t.length, true); head.setUint32(4, h.length, true); head.setUint32(8, p.length, true);
+      bytes.set(t, 12); bytes.set(h, 12 + t.length); bytes.set(p, 12 + t.length + h.length);
+      transfer(bytes, (pointer, length) => swift.starling_clipboard_data(id, pointer, length));
+    };
+    const read = async () => {
+      if (navigator.clipboard?.read) {
+        try {
+          const out = { text: '', html: '', png: null };
+          for (const item of await navigator.clipboard.read()) {
+            for (const type of item.types) {
+              const blob = await item.getType(type);
+              if (type === 'text/plain' && !out.text) out.text = await blob.text();
+              else if (type === 'text/html' && !out.html) out.html = await blob.text();
+              else if (type === 'image/png' && !out.png) out.png = new Uint8Array(await blob.arrayBuffer());
+            }
+          }
+          return out;
+        } catch (error) { /* refused or unsupported: the text alone */ }
+      }
+      if (!navigator.clipboard?.readText) throw new Error('no clipboard');
+      return { text: await navigator.clipboard.readText() };
+    };
+    read().then(answer).catch(() => answer());
   };
   host.push_route = (pointer, length, replace) => {
     const route = textIn(pointer, length);
@@ -655,6 +931,18 @@ export async function startStarling({ canvas, app, appBrotli, preloaded, immutab
     const family = utf8.decode(appBytes().subarray(pointer, pointer + length));
     fontLoader.request(family);
   };
+  // Characters of a script the app's text has no face for: fonts.tsv's script
+  // name ("cjk-sc", "arabic"). A manifest without that script ignores it.
+  host.request_script = (pointer, length) => {
+    fontLoader.requestScript(utf8.decode(appBytes().subarray(pointer, pointer + length)));
+  };
+
+  host.script_pending = (pointer, length) =>
+    fontLoader.scriptPending(utf8.decode(appBytes().subarray(pointer, pointer + length))) ? 1 : 0;
+
+  // (Counted from the request, synchronously: an export that has just laid
+  // its text out asks this before it writes.)
+  host.fonts_pending = () => fontsPending;
 
   // Starling's additions to skwasm (lib/web_ui/skwasm/pdf.cpp, and
   // text/paragraph_style.cpp's fractional line heights, text_style.cpp's
@@ -663,7 +951,7 @@ export async function startStarling({ canvas, app, appBrotli, preloaded, immutab
   // bound to a function that answers 0 — what the export itself returns
   // when it fails — so the app still starts and only that feature is off.
   const skImports = { ...sk };
-  for (const name of ['pdf_write', 'paragraphStyle_setFractionalLineHeights', 'textStyle_setScaleX', 'textStyle_setBaselineShift']) {
+  for (const name of ['pdf_write', 'paragraphStyle_setFractionalLineHeights', 'textStyle_setScaleX', 'textStyle_setBaselineShift', 'paragraphStyle_addLineIndent', 'textStyle_setMetricsOverride', 'paragraph_getGlyphInkBounds', 'paragraph_getGlyphPath', 'paragraphStyle_setFitReserve', 'typeface_createWithIndex']) {
     if (typeof skImports[name] !== 'function') skImports[name] = () => 0;
   }
   const instance = await WebAssembly.instantiate(await appModule, {
@@ -679,7 +967,7 @@ export async function startStarling({ canvas, app, appBrotli, preloaded, immutab
   // straight into an SkData in skwasm's memory. A font may be registered
   // under several family names — the first entry is also given skwasm's
   // fallback name, so text in a family nobody loaded still draws.
-  const registerFont = (bytes, family) => {
+  const registerFont = (bytes, family, faceIndex = -1) => {
     const data = sk.skData_create(bytes.length);
     skBytes().set(bytes, sk.skData_getPointer(data));
     const name = encoder.encode(family ?? '');
@@ -688,6 +976,22 @@ export async function startStarling({ canvas, app, appBrotli, preloaded, immutab
     const ok = swift.starling_font_loaded(data, namePointer, name.length);
     if (namePointer) swift.starling_free(namePointer);
     if (!ok) throw new Error(`starling: font for '${family}' did not parse`);
+  };
+  // The faces of one downloaded file (a collection: 19 MB for five CJK
+  // faces), registered from ONE copy of its bytes in skwasm's memory.
+  const registerFile = (bytes, faces) => {
+    const data = sk.skData_create(bytes.length);
+    skBytes().set(bytes, sk.skData_getPointer(data));
+    try {
+      for (const { family, index } of faces) {
+        const name = encoder.encode(family);
+        const namePointer = swift.starling_alloc(name.length);
+        appBytes().set(name, namePointer);
+        const ok = swift.starling_font_face_loaded(data, namePointer, name.length, index);
+        swift.starling_free(namePointer);
+        if (!ok) throw new Error(`starling: face ${index} for '${family}' did not parse`);
+      }
+    } finally { sk.skData_dispose(data); }
   };
   // `fonts` is a list of {url, families}, or the URL of a JSON file holding
   // one (build/web-app.sh writes fonts/manifest.json). An empty families
@@ -719,12 +1023,25 @@ export async function startStarling({ canvas, app, appBrotli, preloaded, immutab
   if (manifest.some(entry => entry.lazy) && !swift.starling_fonts_changed) {
     throw new Error('starling: deferred fonts require a rebuilt app.wasm');
   }
+  if (manifest.some(entry => entry.faces) && !swift.starling_font_face_loaded) {
+    throw new Error('starling: script fonts require a rebuilt app.wasm');
+  }
   fontLoader = createFontLoader(manifest, {
     register: registerFont,
-    fallback: registerFallback,
+    registerFile,
     changed: () => swift.starling_fonts_changed(),
     status: state => { fontsPending = state.pending.length; onFontStatus?.(state); },
   });
+  // The glyph-fallback chain of the script fonts, declared now in table order
+  // (not as files arrive): a family nobody has loaded yet resolves to nothing
+  // and is skipped, so which face a character gets never depends on timing.
+  for (const family of fontLoader.fallbackChain()) {
+    const name = encoder.encode(family);
+    const pointer = swift.starling_alloc(name.length);
+    appBytes().set(name, pointer);
+    swift.starling_font_fallback(pointer, name.length);
+    swift.starling_free(pointer);
+  }
 
   const transfer = (bytes, callback) => {
     const pointer = swift.starling_alloc(bytes.length);
@@ -736,6 +1053,22 @@ export async function startStarling({ canvas, app, appBrotli, preloaded, immutab
     transfer(encoder.encode(file.name), (name, nameLength) =>
       transfer(file.bytes, (pointer, length) => swift.starling_startup_file(name, nameLength, pointer, length)));
   }
+  for (const row of await recoveryOffers) {
+    if (!swift.starling_recovery_offer || !row.bytes?.byteLength) continue;
+    transfer(encoder.encode(`${row.id}\n${row.kind}\n${row.name}`), (meta, metaLength) =>
+      transfer(row.bytes, (pointer, length) => swift.starling_recovery_offer(meta, metaLength, pointer, length)));
+  }
+  const recent = await recentNames;
+  if (recent.length && swift.starling_recent_names) {
+    transfer(encoder.encode(recent.join('\n')), (pointer, length) => swift.starling_recent_names(pointer, length));
+  }
+  // The page going out of sight (tab switch, close, phone app switch) writes the
+  // recovery copy now instead of on the 2-second timer, which a close cuts short.
+  const pageHidden = () => swift.starling_page_hidden?.();
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') pageHidden();
+  });
+  window.addEventListener('pagehide', pageHidden);
 
   // --- size, before the app mounts, so its first layout is the real one.
   const resize = () => {
@@ -837,12 +1170,15 @@ export async function startStarling({ canvas, app, appBrotli, preloaded, immutab
     const bytes = encoder.encode(character);
     const pointer = bytes.length ? swift.starling_alloc(bytes.length) : 0;
     if (pointer) appBytes().set(bytes, pointer);
-    swift.starling_key(type, physical, logical, pointer, bytes.length, dom.timeStamp);
+    const used = swift.starling_key(type, physical, logical, pointer, bytes.length, dom.timeStamp);
     if (pointer) swift.starling_free(pointer);
-    // The browser's own shortcuts (reload, new tab, find) stay the
-    // browser's; everything else is the app's, so Tab and Space do not
-    // scroll or move focus out of the canvas.
-    if (!dom.metaKey && !dom.ctrlKey) dom.preventDefault();
+    // A key without Ctrl or Cmd is always the app's, so Tab and Space do not
+    // scroll or move focus out of the canvas. A shortcut is the app's when
+    // the app used it (Ctrl+S saves the document, not the page; Ctrl+P, O, F,
+    // H, D, L, K, E, J, U likewise); one it did not use stays the browser's
+    // (Ctrl+T, reload with Ctrl+Shift+R, zoom). Chrome never lets a page take
+    // Ctrl+N, Ctrl+T or Ctrl+W outside an installed app's window.
+    if (used || (!dom.metaKey && !dom.ctrlKey)) dom.preventDefault();
   };
   canvas.tabIndex = 0;
   canvas.addEventListener('keydown', key);
@@ -923,6 +1259,8 @@ export async function startStarling({ canvas, app, appBrotli, preloaded, immutab
   canvas.addEventListener('pointerdown', focusInput);
   canvas.addEventListener('pointerup', focusInput);
   canvas.focus();
+  a11y = createA11y({ canvas, ime, swift });
+  if (a11yEarly !== null) { a11y.tree(a11yEarly); a11yEarly = null; }
   // Keys held while the tab loses focus never send an up; release them.
   window.addEventListener('blur', () => {
     for (const code of [...pressed]) key({ type: 'keyup', code, key: 'Unidentified', location: 0, timeStamp: performance.now() });
@@ -958,5 +1296,86 @@ export async function startStarling({ canvas, app, appBrotli, preloaded, immutab
     return text;
   };
 
-  return { skwasm, swift, debug, fontsPending: () => fontsPending, loadFonts: families => Promise.all(families.map(fontLoader.load)), retryFonts: fontLoader.retry };
+  return { skwasm, swift, debug, a11y, fontsPending: () => fontsPending, loadFonts: families => Promise.all(families.map(fontLoader.load)), retryFonts: fontLoader.retry };
+}
+
+// Recent files (docs/plans/web-parity.md item 3): a tab has no paths, so the
+// page keeps each document opened or saved, by name, in IndexedDB: `recent`
+// holds {name, time, size} (read at start, cheap), `recentBytes` the copy and,
+// where the browser gave one (File System Access API), the file's handle, so
+// a file reopened from Recent saves back in place without a picker.
+// Newest 20 and 200 MB at most; the oldest go first, the newest always stays.
+// (Its own database: the recovery copies' has its own versioning.)
+const RECENT_ROWS = 20;
+const RECENT_BYTES = 200 * 1024 * 1024;
+let recentDatabase;
+function recentDb() {
+  recentDatabase ??= new Promise((resolve, reject) => {
+    if (!globalThis.indexedDB) return reject(new Error('no IndexedDB'));
+    const request = indexedDB.open('starling-office-recent', 1);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains('recent')) db.createObjectStore('recent', { keyPath: 'name' });
+      if (!db.objectStoreNames.contains('recentBytes')) db.createObjectStore('recentBytes', { keyPath: 'name' });
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  return recentDatabase;
+}
+
+function recentRequest(mode, work) {
+  return recentDb().then(db => new Promise((resolve, reject) => {
+    const transaction = db.transaction(['recent', 'recentBytes'], mode);
+    const result = work(transaction.objectStore('recent'), transaction.objectStore('recentBytes'));
+    transaction.oncomplete = () => resolve(result?.result);
+    transaction.onerror = () => reject(transaction.error);
+  }));
+}
+
+async function loadRecentNames() {
+  const rows = await recentRequest('readonly', meta => meta.getAll());
+  return (rows ?? []).sort((a, b) => b.time - a.time).map(row => row.name);
+}
+
+async function keepRecent(name, bytes, handle) {
+  await recentRequest('readwrite', (meta, copies) => {
+    meta.put({ name, time: Date.now(), size: bytes.byteLength });
+    copies.put(handle ? { name, bytes, handle } : { name, bytes });
+    const all = meta.getAll();
+    all.onsuccess = () => {
+      let total = 0;
+      all.result.sort((a, b) => b.time - a.time).forEach((row, index) => {
+        total += row.size;
+        if (index > 0 && (index >= RECENT_ROWS || total > RECENT_BYTES)) {
+          meta.delete(row.name);
+          copies.delete(row.name);
+        }
+      });
+    };
+  });
+}
+
+// {bytes, handle}: through the kept file handle when the user lets us (asked
+// once, here: Save then writes without asking), with its number for
+// write_file; else the copy, handle 0. Null when neither is there.
+async function openRecent(name) {
+  const row = await recentRequest('readonly', (meta, copies) => copies.get(name));
+  if (row?.handle) {
+    try {
+      const mode = { mode: 'readwrite' };
+      if (await row.handle.queryPermission(mode) === 'granted'
+          || await row.handle.requestPermission(mode) === 'granted') {
+        const file = await row.handle.getFile();
+        return { bytes: new Uint8Array(await file.arrayBuffer()), handle: keepFileHandle(row.handle) };
+      }
+    } catch (error) {
+      // Moved or deleted since, or no permission prompt possible: the copy.
+      console.warn('starling: recent file handle:', error);
+    }
+  }
+  if (row?.bytes?.byteLength) return { bytes: row.bytes, handle: 0 };
+  // A list row whose copy is gone (storage evicted it): drop it.
+  await recentRequest('readwrite', (meta, copies) => { meta.delete(name); copies.delete(name); });
+  return null;
 }

@@ -30,13 +30,13 @@
 <!-- office-preloads -->
 <script>
 {
-  let appURL = "app.wasm.gz?v=6dd0d784dcb5e088";
-  let rendererURL = "skwasm-11189c07f4eacad0/skwasm.wasm";
-  try { new DecompressionStream('brotli'); appURL = "app.wasm.br?v=898b1f24ebd34133"; } catch {}
-  try { new DecompressionStream('brotli'); rendererURL = "skwasm-11189c07f4eacad0/skwasm.wasm.br?v=420a338a3356c7cf"; } catch {}
+  let appURL = "app.wasm.gz?v=e93b6f0c81d08fe5";
+  let rendererURL = "skwasm-b2db7f064e04b3c2/skwasm.wasm";
+  try { new DecompressionStream('brotli'); appURL = "app.wasm.br?v=574f581bf32a5e54"; } catch {}
+  try { new DecompressionStream('brotli'); rendererURL = "skwasm-b2db7f064e04b3c2/skwasm.wasm.br?v=df9bf8989d0d5b4b"; } catch {}
   // Share responses with the host instead of relying on preload-cache reuse.
   globalThis.__starlingPreloads = {};
-  for (const url of [appURL, rendererURL, "fonts/manifest.json?v=d1d8dc0a0ee11e68"]) {
+  for (const url of [appURL, rendererURL, "fonts/manifest.json?v=a8a50d8f2203fd43"]) {
     const response = fetch(url);
     response.catch(() => {}); // errors are handled when the host consumes it
     globalThis.__starlingPreloads[new URL(url, document.baseURI).href] = response;
@@ -56,25 +56,25 @@
     console.error(String(event.error?.stack || event.message));
     window.dispatchEvent(new Event('starling-reader-failed'));
   });
-  import { startStarling } from './starling.js?v=74ae4a76952c5834';
+  import { startStarling } from './starling.js?v=16f83e4d16962e2e';
   const fontStatus = document.getElementById('font-status');
   const retryFonts = fontStatus.querySelector('button');
   retryFonts.addEventListener('click', () => window.starling?.retryFonts().catch(console.error));
   startStarling({
     canvas: document.getElementById('starling'),
-    appBrotli: "app.wasm.br?v=898b1f24ebd34133",
+    appBrotli: "app.wasm.br?v=574f581bf32a5e54",
     preloaded: globalThis.__starlingPreloads,
-    app: 'app.wasm.gz?v=6dd0d784dcb5e088',
+    app: 'app.wasm.gz?v=e93b6f0c81d08fe5',
     // The app's command line (Office: ['--slides'] starts in Slides).
     args: ["garden-brief.docx"],
     initialFiles: [{"name": "garden-brief.docx", "url": "examples/garden-brief.docx?v=5c1f2f2d5a4fc1e0"}],
     // The tab's URL path is the app's route (the wiki opens the page it names).
     initialRoute: location.pathname + location.search + location.hash,
-    skwasmBrotli: "skwasm-11189c07f4eacad0/skwasm.wasm.br?v=420a338a3356c7cf",
-    skwasmBase: 'skwasm-11189c07f4eacad0/',
+    skwasmBrotli: "skwasm-b2db7f064e04b3c2/skwasm.wasm.br?v=df9bf8989d0d5b4b",
+    skwasmBase: 'skwasm-b2db7f064e04b3c2/',
     // Written by build/web-app.sh; the first face is also the fallback
     // for any family nobody loaded.
-    fonts: 'fonts/manifest.json?v=d1d8dc0a0ee11e68',
+    fonts: 'fonts/manifest.json?v=a8a50d8f2203fd43',
     onFontStatus({ pending, failed }) {
       fontStatus.hidden = !pending.length && !failed.length;
       fontStatus.querySelector('span').textContent = failed.length
